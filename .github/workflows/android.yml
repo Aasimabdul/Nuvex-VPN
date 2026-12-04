@@ -39,22 +39,24 @@ jobs:
           fi
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses || true
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install "platforms;android-35" "build-tools;35.0.0"
-      - name: Add bundled server configs from secret
-        env:
-          WG_CONFIGS_B64: ${{ secrets.WG_CONFIGS_B64 }}
-        run: |
-          if [ -n "$WG_CONFIGS_B64" ]; then
-            mkdir -p app/src/main/assets
-            printf '%s' "$WG_CONFIGS_B64" | base64 -d | tar xz -C app/src/main/assets
-            ls app/src/main/assets/configs
-          else
-            echo "WG_CONFIGS_B64 is not set; building without server configs"
-          fi
       - name: Build split APKs
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
           ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
         run: gradle --no-daemon :app:assembleDebug
+      - name: Refuse APKs that contain private WireGuard configs
+        shell: bash
+        run: |
+          set -euo pipefail
+          # CI artifacts and releases are public. Private keys must never be packaged here.
+          # For private builds with bundled configs, build locally with app/src/main/assets/configs/.
+          for apk in app/build/outputs/apk/debug/*.apk; do
+            if unzip -Z1 "$apk" | grep -q '^assets/configs/'; then
+              echo "::error file=$apk::APK contains assets/configs (private WireGuard keys). Refusing to publish."
+              exit 1
+            fi
+          done
+          echo "No bundled WireGuard configs found in APKs."
       - name: Enforce 5 MiB per-APK budget and calculate checksums
         shell: bash
         run: |
