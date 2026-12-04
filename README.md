@@ -16,9 +16,9 @@
 
 ## What is Nuvex?
 
-Nuvex is an open-source Android VPN app prototype with a dark navy/neon-blue interface. The home screen has been redesigned to use vertical space more efficiently and no longer asks users to import a WireGuard configuration file.
+Nuvex is an open-source Android VPN app prototype (Kotlin, WireGuard tunnel library) with a dark neon interface. It connects through WireGuard `.conf` profiles that **you** import, or that a private build bundles from `app/src/main/assets/configs/` (git-ignored; those files contain private keys and must never be committed or published).
 
-> **Important:** Automatic VPN connection is not implemented yet. The Connect button currently explains that a verified provider integration and live VPN gateways are required. The country list is a visual preview only; these are not working servers. Do not rely on this development build to protect traffic.
+> **Important:** Nuvex does not operate or promise any free servers. Country labels come from the profile that is present on the device; no availability or speed is claimed. "Connected" is shown only after a WireGuard handshake with the server is observed. This is a prototype and not suitable for sensitive traffic.
 
 ## APK size
 
@@ -35,12 +35,14 @@ Those sizes refer to the previous build and must be re-verified for this UI upda
 
 | Area | Status |
 | --- | --- |
-| Compact dark UI with reduced vertical padding | Implemented |
-| Manual `.conf` import flow | Removed from the home screen |
-| Automatic provider discovery | Not implemented |
-| Real free country gateways | Not available |
-| Connect button | Explains the missing provider/gateway dependency; does not fake a connection |
-| DNS / IPv4 / IPv6 leak and network-change testing | Not verified |
+| Manual `.conf` import (kept in memory only, not persisted) | Implemented |
+| Android VPN permission flow, denial message | Implemented, not device-tested |
+| Connected only after handshake verification | Implemented, not device-tested |
+| Network-loss warning and re-verification | Implemented, not device-tested |
+| Kill switch | Delegated to Android Always-on VPN + "Block connections without VPN" (shortcut in app) |
+| Automatic provider discovery / real free gateways | Not implemented, no provider agreement |
+| DNS / IPv6 leak testing, long-duration stability | Not verified |
+| CI | Builds debug APKs only; never bundles private configs (guard step fails the build if present) |
 | Production release | Not ready |
 
 ## How automatic connection must work
