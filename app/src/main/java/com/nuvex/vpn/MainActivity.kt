@@ -5,8 +5,13 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
@@ -15,6 +20,8 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.UnknownHostException
 import com.wireguard.android.backend.Tunnel
 
 private object P {
@@ -22,7 +29,7 @@ private object P {
     val raised = Color.rgb(31, 25, 57); val blue = Color.rgb(153, 67, 255)
     val cyan = Color.rgb(196, 111, 255); val text = Color.rgb(245, 244, 255)
     val muted = Color.rgb(164, 166, 194); val stroke = Color.rgb(51, 43, 79)
-    val green = Color.rgb(54, 239, 157); val red = Color.rgb(255, 76, 101)
+    val green = Color.rgb(54, 239, 157); val red = Color.rgb(255, 76, 101); val amber = Color.rgb(255, 193, 77)
 }
 private data class Profile(val flag: String, val name: String, val server: String, val config: String, val endpoint: String = "")
 
@@ -39,8 +46,17 @@ private val BUNDLED_SERVERS = listOf(
 class MainActivity : Activity() {
     private val profiles = mutableListOf<Profile>()
     private var selected = 0
+    /** True only after the tunnel is up AND a WireGuard handshake with the server was observed. */
     private var connected = false
-    private val engine by lazy { WireGuardEngine(this) }
+    @Volatile private var busy = false
+    @Volatile private var verifying = false
+    private var networkLost = false
+    private val underlying = HashSet<Network>()
+    private val engine by lazy { WireGuardEngine.shared(this) }
+    private val netCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { runOnUiThread { onNetworkAvailable(network) } }
+        override fun onLost(network: Network) { runOnUiThread { onNetworkLost(network) } }
+    }
     private lateinit var list: LinearLayout
     private lateinit var status: TextView
     private lateinit var detail: TextView
@@ -59,7 +75,7 @@ class MainActivity : Activity() {
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         header.addView(label("⬡  Nuvex VPN", 25f, P.text, true), LinearLayout.LayoutParams(0, dp(48), 1f))
         header.addView(pill("✦ FREE", P.raised, P.cyan)); root.addView(header)
-        root.addView(label("Secure  ·  Fast  ·  Free", 13f, P.muted), margin(0, 18))
+        root.addView(label("WireGuard tunnel  ·  your servers", 13f, P.muted), margin(0, 18))
         root.addView(label("YOUR CONNECTION", 12f, P.cyan, true).apply { gravity = Gravity.CENTER }, margin(8, 4))
         root.addView(label("One tap to feel safer.", 22f, P.text, true).apply { gravity = Gravity.CENTER }, margin(0, 5))
         root.addView(label("Choose your location below.", 14f, P.muted).apply { gravity = Gravity.CENTER }, margin(0, 14))
@@ -77,7 +93,7 @@ class MainActivity : Activity() {
             background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Color.rgb(191, 104, 255), Color.rgb(100, 39, 230))).apply { shape = GradientDrawable.OVAL; setStroke(dp(4), Color.rgb(74, 37, 119)) }
         }
         connect.setOnClickListener {
-            if (connected) disconnectVpn()
+            if (connected || (!busy && !verifying && engine.currentState() == Tunnel.State.UP)) disconnectVpn()
             else if (profiles.isEmpty()) showStatus("NO SERVERS", "No server configs are bundled in this build.")
             else {
                 val intent = VpnService.prepare(this)
@@ -101,9 +117,137 @@ class MainActivity : Activity() {
         }
         root.addView(importButton, margin(10, 0))
         root.addView(label("Config files stay on this device; never upload private keys publicly.", 12f, P.muted), margin(8, 0))
+        val killSwitch = button("Kill switch: Android VPN settings", P.raised).apply {
+            setTextColor(P.cyan); textSize = 13f; minHeight = dp(48)
+            setOnClickListener {
+                try { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+                catch (e: android.content.ActivityNotFoundException) { Toast.makeText(this@MainActivity, "VPN settings are not available on this device.", Toast.LENGTH_LONG).show() }
+            }
+        }
+        root.addView(killSwitch, margin(10, 0))
+        root.addView(label("For leak protection, enable Always-on VPN and Block connections without VPN there (if listed for Nuvex).", 12f, P.muted), margin(6, 0))
         root.addView(label("DARK NAVY  ·  NEON CYAN  ·  WIREGUARD", 9f, P.muted).apply { gravity = Gravity.CENTER; letterSpacing = 0.035f }, margin(18, 0))
         loadBundledProfiles()
         renderProfiles()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        underlying.clear()
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        cm.registerNetworkCallback(request, netCallback)
+    }
+
+    override fun onStop() {
+        getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCallback)
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        engine.stateListener = { state -> runOnUiThread { onTunnelStateChanged(state) } }
+        syncWithEngine()
+    }
+
+    override fun onDestroy() {
+        engine.stateListener = null
+        super.onDestroy()
+    }
+
+    /** Re-reads the real tunnel state (e.g. after the screen was closed and reopened). */
+    private fun syncWithEngine() {
+        if (busy) return
+        val up = engine.currentState() == Tunnel.State.UP
+        if (!up) {
+            if (connected) { connected = false; showStatus("DISCONNECTED", "VPN tunnel stopped."); connect.text = "⏻\nCONNECT" }
+            return
+        }
+        val label = engine.activeLabel ?: "server"
+        connect.text = "⏻\nDISCONNECT"
+        if (engine.verified) { connected = true; showStatus("CONNECTED", "Handshake verified · $label") }
+        else { connected = false; startVerification(label, engine.startedAtMillis, tearDownOnFailure = false) }
+    }
+
+    private fun onTunnelStateChanged(state: Tunnel.State) {
+        if (state == Tunnel.State.DOWN && connected && !busy) {
+            connected = false; engine.verified = false
+            showStatus("DISCONNECTED", "VPN tunnel stopped (revoked by Android or another VPN app).")
+            connect.text = "⏻\nCONNECT"; connect.isEnabled = true
+        }
+    }
+
+    private fun onNetworkAvailable(network: Network) {
+        underlying.add(network)
+        if (networkLost && connected) {
+            networkLost = false
+            connected = false; engine.verified = false
+            startVerification(engine.activeLabel ?: "server", System.currentTimeMillis(), tearDownOnFailure = false)
+        } else networkLost = false
+    }
+
+    private fun onNetworkLost(network: Network) {
+        underlying.remove(network)
+        if (underlying.isEmpty() && connected) {
+            networkLost = true
+            showStatus("NETWORK LOST", "No internet. The tunnel stays up and keeps blocking traffic until a network returns.")
+        }
+    }
+
+    /**
+     * Waits for a real WireGuard handshake after [since]. Only then is "CONNECTED" shown.
+     * A DNS lookup is issued only to make WireGuard send its first packet; its result is ignored
+     * because success is judged purely by the handshake.
+     */
+    private fun startVerification(label: String, since: Long, tearDownOnFailure: Boolean) {
+        if (verifying) return
+        verifying = true
+        showStatus("VERIFYING…", "Waiting for the server handshake · $label")
+        connect.isEnabled = false
+        Thread {
+            val ok = awaitHandshake(since)
+            verifying = false
+            if (ok) engine.verified = true
+            runOnUiThread {
+                connected = ok
+                if (ok) {
+                    showStatus("CONNECTED", "Handshake verified · $label")
+                    connect.text = "⏻\nDISCONNECT"; connect.isEnabled = true
+                } else if (tearDownOnFailure) {
+                    busy = true
+                    Thread {
+                        val error = runCatching { engine.disconnect() }.exceptionOrNull()
+                        runOnUiThread {
+                            busy = false
+                            connect.text = "⏻\nTRY AGAIN"; connect.isEnabled = true
+                            showStatus("CONNECTION FAILED", if (error == null) "No handshake from the server within 20 s. Check the config and that the server is reachable." else "No handshake, and the tunnel could not be stopped cleanly.")
+                        }
+                    }.start()
+                } else {
+                    showStatus("NOT VERIFIED", "Tunnel is up but the server did not answer. Traffic is blocked; disconnect or wait.")
+                    connect.text = "⏻\nDISCONNECT"; connect.isEnabled = true
+                }
+            }
+        }.start()
+    }
+
+    private fun awaitHandshake(since: Long): Boolean {
+        Thread {
+            try { InetAddress.getByName("one.one.one.one") }
+            catch (e: UnknownHostException) { /* expected until the tunnel has a handshake; not used as a success signal */ }
+        }.apply { isDaemon = true }.start()
+        val deadline = System.currentTimeMillis() + 20_000
+        while (System.currentTimeMillis() < deadline) {
+            val state = runCatching { engine.currentState() }.getOrDefault(Tunnel.State.DOWN)
+            if (state != Tunnel.State.UP) return false
+            val handshake = runCatching { engine.latestHandshakeEpochMillis() }.getOrDefault(0L)
+            if (handshake >= since && handshake > 0L) return true
+            Thread.sleep(500)
+        }
+        return false
     }
 
     /** Reads the bundled country configs. A missing or invalid file is skipped, never faked. */
@@ -169,40 +313,41 @@ class MainActivity : Activity() {
     private fun connectVpn() {
         val profile = profiles.getOrNull(selected) ?: run { showStatus("CHOOSE A SERVER", "Select a country first."); return }
         showStatus("CONNECTING…", profile.name); connect.isEnabled = false
+        busy = true
         Thread {
             try {
-                engine.connect("nuvex", profile.config) { state ->
-                    runOnUiThread {
-                        if (state == Tunnel.State.UP) { connected = true; showStatus("CONNECTED", "Tunnel is up · " + profile.name); connect.text = "⏻\nDISCONNECT"; connect.isEnabled = true }
-                        else if (state == Tunnel.State.DOWN && connected) { connected = false; showStatus("DISCONNECTED", "VPN tunnel stopped."); connect.text = "⏻\nCONNECT"; connect.isEnabled = true }
-                    }
-                }
-                runOnUiThread {
-                    connected = engine.currentState() == Tunnel.State.UP
-                    showStatus(if (connected) "CONNECTED" else "NOT CONNECTED", if (connected) "Tunnel is up · " + profile.name else "Tunnel did not report an active state.")
-                    connect.text = if (connected) "⏻\nDISCONNECT" else "⏻\nCONNECT"; connect.isEnabled = true
-                }
+                engine.connect("nuvex", profile.config) { state -> runOnUiThread { onTunnelStateChanged(state) } }
+                engine.activeLabel = profile.name
+                runOnUiThread { busy = false; connect.text = "⏻\nDISCONNECT"; startVerification(profile.name, engine.startedAtMillis, tearDownOnFailure = true) }
             } catch (e: Exception) {
-                runOnUiThread { connected = false; showStatus("CONNECTION FAILED", e.message?.take(100) ?: "Check the config and server."); connect.text = "⏻\nTRY AGAIN"; connect.isEnabled = true }
+                runOnUiThread {
+                    busy = false; connected = false
+                    showStatus("CONNECTION FAILED", e.message?.take(100) ?: "Check the config and server.")
+                    connect.text = "⏻\nTRY AGAIN"; connect.isEnabled = true
+                }
             }
         }.start()
     }
 
     private fun disconnectVpn() {
         connect.isEnabled = false
+        busy = true
         Thread {
             val error = runCatching { engine.disconnect() }.exceptionOrNull()
+            val stillUp = runCatching { engine.currentState() == Tunnel.State.UP }.getOrDefault(false)
             runOnUiThread {
-                connected = false
-                showStatus(if (error == null) "NOT CONNECTED" else "DISCONNECT ERROR", if (error == null) "VPN tunnel stopped." else "Please try again.")
-                connect.text = "⏻\nCONNECT"; connect.isEnabled = true
+                busy = false; networkLost = false
+                connected = stillUp
+                if (error == null) showStatus("NOT CONNECTED", "VPN tunnel stopped.")
+                else showStatus("DISCONNECT ERROR", if (stillUp) "Tunnel may still be active. Please try again." else "Tunnel is down.")
+                connect.text = if (stillUp) "⏻\nDISCONNECT" else "⏻\nCONNECT"; connect.isEnabled = true
             }
         }.start()
     }
 
     private fun showStatus(title: String, message: String) {
         status.text = title; detail.text = message
-        status.setTextColor(if (title == "CONNECTED") P.green else if (title.contains("FAILED") || title.contains("ERROR") || title.contains("DENIED")) P.red else P.text)
+        status.setTextColor(if (title == "CONNECTED") P.green else if (title.contains("FAILED") || title.contains("ERROR") || title.contains("DENIED")) P.red else if (title.contains("LOST") || title.contains("NOT VERIFIED")) P.amber else P.text)
     }
 
     private fun renderProfiles() {
