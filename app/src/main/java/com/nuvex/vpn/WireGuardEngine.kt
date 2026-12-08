@@ -33,9 +33,20 @@ class WireGuardEngine(context: Context) {
 
         val parsedConfig = Config.parse(BufferedReader(StringReader(profileText)))
         val tunnel = AppTunnel(tunnelName, onStateChanged)
-        // setState only returns UP after the backend has successfully established the tunnel.
-        backend.setState(tunnel, Tunnel.State.UP, parsedConfig)
-        activeTunnel = tunnel
+        // A backend failure can occur after setup has partially begun. Attempt to bring
+        // this tunnel down before propagating the original error to the connection manager.
+        try {
+            backend.setState(tunnel, Tunnel.State.UP, parsedConfig)
+            activeTunnel = tunnel
+        } catch (failure: Exception) {
+            try {
+                backend.setState(tunnel, Tunnel.State.DOWN, null)
+            } catch (cleanupFailure: Exception) {
+                failure.addSuppressed(cleanupFailure)
+            }
+            activeTunnel = null
+            throw failure
+        }
     }
 
     @Synchronized
