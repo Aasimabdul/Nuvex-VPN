@@ -30,13 +30,22 @@ class VpnConnectionManager(
     private var activeLocationId: String? = null
 
     suspend fun connect(request: SessionRequest) {
+        if (mutableState.value is VpnState.Connecting ||
+            mutableState.value is VpnState.Connected ||
+            mutableState.value is VpnState.Disconnecting
+        ) return
+
         if (VpnService.prepare(appContext) != null) {
             mutableState.value = VpnState.PermissionRequired
             return
         }
+
+        var createdSessionId: String? = null
+        var tunnelAttempted = false
         mutableState.value = VpnState.Connecting
         try {
             val session = providers.createSession(request)
+            createdSessionId = session.id
             require(session.protocol.equals("wireguard", ignoreCase = true)) {
                 "The selected provider session is not WireGuard-compatible."
             }
@@ -44,6 +53,7 @@ class VpnConnectionManager(
                 "The provider returned an empty connection profile."
             }
 
+            tunnelAttempted = true
             withContext(Dispatchers.IO) {
                 engine.connect("nuvex", session.configuration) { /* State is checked below. */ }
                 check(engine.currentState() == Tunnel.State.UP) {
@@ -51,23 +61,40 @@ class VpnConnectionManager(
                 }
             }
             providerSessionId = session.id
+            createdSessionId = null
             activeLocationId = session.locationId
             mutableState.value = VpnState.Connected(
                 locationId = session.locationId,
                 connectedAtEpochMillis = System.currentTimeMillis()
             )
-        } catch (e: ProviderNotConfiguredException) {
-            mutableState.value = VpnState.ProviderNotConfigured
         } catch (e: Exception) {
-            mutableState.value = VpnState.Error(
-                when {
-                    e.message?.contains("permission", ignoreCase = true) == true ->
-                        "VPN permission is required. Allow the Android VPN prompt and try again."
-                    e.message?.contains("timeout", ignoreCase = true) == true ->
-                        "The VPN connection timed out. Please try again."
-                    else -> "Nuvex couldn't establish a secure VPN connection. Please try again."
+            if (tunnelAttempted) {
+                try {
+                    withContext(Dispatchers.IO) { engine.disconnect() }
+                } catch (_: Exception) {
+                    // Preserve the original connection error; engine cleanup is best-effort.
                 }
-            )
+            }
+            createdSessionId?.let { id ->
+                try {
+                    providers.revokeSession(id)
+                } catch (_: Exception) {
+                    // Preserve the original connection error; provider revocation is best-effort.
+                }
+            }
+            mutableState.value = if (e is ProviderNotConfiguredException) {
+                VpnState.ProviderNotConfigured
+            } else {
+                VpnState.Error(
+                    when {
+                        e.message?.contains("permission", ignoreCase = true) == true ->
+                            "VPN permission is required. Allow the Android VPN prompt and try again."
+                        e.message?.contains("timeout", ignoreCase = true) == true ->
+                            "The VPN connection timed out. Please try again."
+                        else -> "Nuvex couldn't establish a secure VPN connection. Please try again."
+                    }
+                )
+            }
         }
     }
 
